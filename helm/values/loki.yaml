@@ -1,5 +1,19 @@
+# loki-stack 2.10.3 (Loki v2.9.3 + Promtail)
+# Install/upgrade:
+#   helm upgrade --install loki grafana/loki-stack \
+#     --version 2.10.3 -n monitoring -f helm/values/loki.yaml
+#
+# Memory sized from real usage (7 days, Nov 2026):
+# request ≈ normal usage, limit ≈ 2x headroom. No CPU limits (they throttle).
+
 loki:
-  isDefault: false
+  isDefault: false              # Prometheus is Grafana's default datasource — two defaults crash Grafana
+  resources:                    # avg ~50Mi, peak ~124Mi, CPU peak ~0.03 cores
+    requests: { cpu: 50m, memory: 128Mi }
+    limits:   { memory: 256Mi }
 
 promtail:
-  enabled: true
+  enabled: true                 # must stay here: helm upgrade -f replaces earlier --set values
+  resources:                    # DaemonSet, 1 per node — avg ~100Mi, peak ~146Mi, CPU peak ~0.03 cores
+    requests: { cpu: 25m, memory: 128Mi }
+    limits:   { memory: 256Mi }

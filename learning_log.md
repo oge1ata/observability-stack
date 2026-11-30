@@ -22,7 +22,7 @@
   - port-forward dying mid-rollout
   - ServiceMonitor never applied (uncommitted file / ArgoCD not synced yet)
   - latency panel stacked to 100%
-  - cluster-wide restarts — undersized 2 GB workers causing OOM → slow etcd → probe failures → restart loop; fixed by resizing workers to 4 GB + adding resource requests. Verified 6 days later.
+  - cluster-wide restarts — undersized 2 GB workers causing OOM → slow etcd → probe failures → restart loop; resizing workers to 4 GB + adding resource requests stopped the OOM kills, but restarts continued for other reasons (see Part 2, "Why pods still restart").
 - **Biggest lessons:**
   - Restart count alone means nothing — reason + exit code + timestamp tell you if it's the app, the probe, or the node.
   - When everything is unhealthy at once, look at the nodes, not the pods.
@@ -53,7 +53,7 @@
 - Installed `grafana/loki-stack` with Promtail enabled.
 - Promtail is a DaemonSet (one per node) that tails container log files and ships them to Loki with Kubernetes labels attached.
 - Loki only indexes labels, not the full log text — much cheaper than Elasticsearch, slower for full-text search.
-- Logs survive the pod — `kubectl logs` doesn't once a pod is replaced.
+- Logs survive the app's pods — `kubectl logs` doesn't once a pod is replaced. (Loki's own storage is a separate question — see Part 2, "Loki loses its logs when its pod is replaced".)
 - Note: loki-stack is deprecated and Promtail is end-of-life; Grafana Alloy is the replacement. Fine for learning, but I'd use Alloy in production.
 
 ## 🐛 Debugging: Grafana in CrashLoopBackOff
@@ -179,25 +179,55 @@
 - Not fixed yet: etcd still logs `took too long` (62 in 5 min, up to ~1s) — some is restart churn, but etcd is on the control plane, which already had 4 GB. Memory may not be its bottleneck — suspect slow disk fsync on the VM.
 - Loki isn't part of kube-prometheus-stack — still no resource requests, 19 restarts. Needs the same treatment in `helm/values/loki.yaml`.
 
-## ✅ Checked: the node fix held (Nov 9)
-- 6 days after the resize, pods showed new restarts — but every one finished at the same second (2026-11-08 20:50:42) with `Reason: Unknown, Exit Code: 255`.
-- Same signature as Oct 27: the VMs paused/restarted (Mac sleep), not the cluster starving. No `SystemOOM` events, all nodes Ready.
-- etcd `took too long`: 6 in 15 min (was 62 in 5 min) — the slowness was mostly memory pressure + restart churn, not disk.
-- Lesson: same restart count, different story — checking reason + exit code + timestamp stopped me from "fixing" memory again.
+## 🔁 Checked: the memory fix held, the restarts didn't stop (Nov 9, corrected Nov 30)
+- No `SystemOOM` events found and all nodes Ready, so the memory fix looked good.
+- Most monitoring pods last stopped at the same second (2026-11-08 20:50:42), `Unknown` / exit 255 — something hit the whole cluster at once.
+- Correction: I first wrote that *every* pod stopped at that second and called it fixed. Not true: one node-exporter had exit 143 at 13:30:56, and kube-state-metrics had 9 restarts with no last state shown. I skipped the rows that didn't fit.
+- etcd `took too long`: 6 in 15 min (was 62 in 5 min). One quiet sample — it was 36 in 15 min on Nov 30.
+- Lesson: explain the rows that don't fit before calling something fixed.
 
 ---
 
 # Part 2 — Next steps
 
-## ⏳ 1. Loki values
-- Add resource requests to `helm/values/loki.yaml` for Loki + Promtail (loki-0 at 25 restarts).
-- Size from `max by (pod, container) (max_over_time(container_memory_working_set_bytes{namespace="monitoring", pod=~"loki.*", container!=""}[7d]))`.
-- Apply with `helm upgrade loki grafana/loki-stack --version 2.10.3 -n monitoring -f helm/values/loki.yaml`.
+## ✅ 1. Loki values — sized and applied (Nov 23 → Nov 29)
+- Sized from 7 days of real usage (same query as the Prometheus stack, `pod=~"loki.*"`):
+  - Loki: avg ~50Mi, peak ~124Mi, CPU peak ~0.03 cores
+  - Promtail (×3, one per node): avg ~100Mi, peak ~146Mi, CPU peak ~0.03 cores
+- `helm/values/loki.yaml`: Loki request 50m / 128Mi, limit 256Mi. Promtail request 25m / 128Mi, limit 256Mi. No CPU limits.
+- `helm template ... -f helm/values/loki.yaml` confirmed the resources land on the StatefulSet (Loki) and DaemonSet (Promtail).
+- Latest restart of Loki and others was the same second (Nov 23 18:27:02), exit 255 — a whole-cluster event. That only explains the latest of Loki's 32 restarts.
+- kube-state-metrics (18 restarts) also logged `Failed to contact API server for /livez`, on Nov 17 and Nov 23 — a separate symptom, see "Why pods still restart".
+- Applied Nov 29: `helm upgrade loki grafana/loki-stack --version 2.10.3 -n monitoring -f helm/values/loki.yaml` → revision 3.
+- Promtail rolled one node at a time (DaemonSet rolling update); `kubectl rollout status ds/loki-promtail` waits for it. All 3 on new resources, 0 restarts, nothing Pending.
+- Logs still flowing afterwards: LogQL `sum(count_over_time({app="demo-app"}[10m]))` returned lines (the `/metrics` scrape access logs).
+- Gotcha: `-l app=promtail` found nothing — the Promtail pods use `app.kubernetes.io/name=promtail`, Loki uses `app=loki`. Check real labels with `--show-labels` before trusting an empty result.
+- loki-0 restarted once right after the upgrade — not OOM (exit 0, `Completed`); the kubelet killed it for failing its liveness probe. The probe hits `/ready` (45s delay, 3 failures × 10s), so slow start-up is likely, but not proven. It had 5 restarts a day later.
+- Lesson: a liveness probe pointed at a *readiness* endpoint kills pods that are just slow to start. Liveness = "is it stuck?", readiness = "can it take traffic yet?". If it keeps happening, raise `loki.livenessProbe.initialDelaySeconds` in the values.
 
-## ⏳ 2. Test `DemoAppPodsUnavailable`
-- A bad image tag won't fire it: the rolling update keeps all 3 old pods up while the new one sits in `ImagePullBackOff`, so available still = desired. (ArgoCD self-heal may also revert a manual `kubectl set image`.)
-- Instead: `kubectl cordon` both workers → delete one demo-app pod → replacement stays Pending → 2/3 available → fires after 1m. `kubectl uncordon` → resolves.
-- Screenshot Firing and Resolved for the README.
+## 🔍 Found: Loki loses its logs when its pod is replaced (corrected Nov 30)
+- Loki's `storage` volume is an `emptyDir`, and there's no PVC.
+- An `emptyDir` survives container restarts; it's deleted when the *pod* is deleted. RESTARTS going up = logs kept. New pod (AGE resets) = logs gone.
+- Correction: I first wrote that every restart / VM pause wiped the logs. Wrong.
+- The Nov 29 `helm upgrade` replaced the pod, so whatever older logs were stored were lost — I expected to lose about an hour, it could have been weeks.
+- Cluster has no StorageClass, so persistence can't just be switched on.
+- Lesson: check where data lives *before* an upgrade that replaces the pod.
+
+## 🔍 Why pods still restart (Nov 30)
+- Symptom: kube-state-metrics at 42 restarts, operator 21; scheduler and controller-manager restarted at 20:45 after losing their leader lease (API server timed out).
+- Cause A, confirmed — the Mac sleeps. `pmset -g custom`: `sleep 1` (after 1 idle minute). 30 gaps over 3 min in 24h of node-exporter data, many ~15 min. `pmset -g log` shows sleep at 17:50:11; node-exporter (17:50:25) and Loki (17:50:29) were stopped seconds later, kube-state-metrics at 17:53:48. It doesn't explain every gap: 18:21–18:36 happened with the Mac awake.
+- Cause B, suspected — the Mac is short of memory. At 20:45 it was awake (last sleep 18:00, woke 18:07), yet probes failed across all nodes at once. Inside the VMs: ~2.2–2.6 GB free, CPU 90%+ idle, no OOM kills. On the Mac: 16 GB RAM, 3 VMs × 4 GB = 12 GB, swap 19.5 of 20 GB used.
+- The 2 → 4 GB worker resize fixed OOM inside the VMs but took 4 GB more from the Mac, so it may have contributed to B.
+- Lesson: the VMs can look healthy while the machine underneath them isn't.
+- To do: keep the Mac awake while testing (`caffeinate -is`), free up Mac memory, then see if restarts stop.
+
+## ✅ 2. Tested `DemoAppPodsUnavailable` (Nov 30)
+- A bad image tag wouldn't have fired it: the rolling update (25% of 3 → maxUnavailable rounds down to 0) keeps all 3 old pods up while the new one fails.
+- Instead: `kubectl cordon` both workers → deleted one demo-app pod → its replacement couldn't be scheduled → 2/3 available → `kubectl uncordon`.
+- Result, from Prometheus's `ALERTS` series (30s samples, UTC): 2/3 available and alert pending by 21:10:32 → firing by 21:11:32 → back to 3/3 and alert gone by 21:13:32.
+- The `for: 1m` worked: pending for about a minute before firing.
+- Tested the rule in Prometheus only — not delivery to a person (no Slack/email receiver is set up in `helm/values/prometheus.yaml`).
+- Restart counts didn't move in the ~30 min around the test with `caffeinate` running and swap down from 19.5 to 13.2 GB used. Encouraging, but too short to prove the cause.
 
 ## ⏳ 3. Fix the kubeadm metrics targets
 - Change `--bind-address=127.0.0.1` → `0.0.0.0` in the controller-manager and scheduler static pod manifests, `--listen-metrics-urls` → `http://0.0.0.0:2381` for etcd, and `metricsBindAddress: "0.0.0.0:10249"` in the kube-proxy ConfigMap.
@@ -210,3 +240,7 @@
 - Most likely: a VM pause (Oct 27 23:11 or Nov 8 20:50) or the node starvation from "restarts everywhere". Requests in flight during a VM freeze count the frozen time as latency.
 - Retention is 7d — if the spike is older, the data is gone; say so in the write-up.
 - Write up as: symptom → what I checked → what the data showed → root cause.
+
+## ⏳ 5. Give Loki persistent storage
+- Install a storage provisioner (e.g. local-path-provisioner — stores volumes on the node's disk), then set `loki.persistence.enabled: true` with a size (e.g. 5Gi) in `helm/values/loki.yaml`.
+- Trade-off: local-path ties Loki to one node's disk. Fine for a lab; in the cloud (Project 3) it'd be a real disk via the cloud StorageClass.
